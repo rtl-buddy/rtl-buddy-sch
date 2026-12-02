@@ -470,6 +470,117 @@ def _flattened_signals_from_modport(
     return flat
 
 
+@dataclass(frozen=True)
+class Definition:
+    """One declaration site of a named SystemVerilog symbol.
+
+    Populated only by the ``kythe`` frontend (rtl-buddy/rtl_buddy#199),
+    which reads ``verible-verilog-kythe-extractor`` output at the
+    frontend boundary; nothing here carries a Kythe vname or raw fact.
+
+    ``qualified_name`` is the declaration scope chain joined with ``.``
+    — ``cfg_pkg.WIDTH``, ``top.r``, ``cfg_pkg.inc.v`` — i.e. *where the
+    symbol is declared*, not an elaborated instance path. ``scope`` is
+    that chain minus the last component (``""`` for a symbol declared
+    at compilation-unit scope: a module, package, interface, macro).
+    Unnamed scopes the extractor cannot name (generate blocks) appear
+    as ``anonymous-scope-<N>`` components.
+
+    ``kind`` is one of :data:`XREF_DEFINITION_KINDS`: the Kythe node
+    kind, refined against the Verible CST where Kythe is coarse (Kythe
+    reports parameters, ports, instances and enum typedefs all as
+    ``variable``, and tasks as ``function``).
+
+    ``location`` anchors the declared identifier token itself.
+    """
+
+    name: str
+    qualified_name: str
+    kind: str
+    scope: str
+    location: SourceLocation
+
+
+#: Definition kinds the kythe frontend emits. Anything Kythe reports
+#: that the frontend does not recognise passes through verbatim.
+XREF_DEFINITION_KINDS: tuple[str, ...] = (
+    "module",
+    "interface",
+    "program",
+    "package",
+    "class",
+    "typedef",
+    "function",
+    "task",
+    "parameter",
+    "port",
+    "argument",
+    "instance",
+    "genvar",
+    "constant",
+    "member",
+    "variable",
+    "macro",
+)
+
+#: Reference kinds: a plain use, a function/task call site, and the
+#: package named by an ``import pkg::…;`` item.
+XREF_REFERENCE_KINDS: tuple[str, ...] = ("ref", "call", "import")
+
+
+@dataclass(frozen=True)
+class Reference:
+    """One use site of a named symbol, resolved by the Kythe extractor.
+
+    ``name`` / ``qualified_name`` name the *referenced* symbol (same
+    spelling as :attr:`Definition.qualified_name`), so a reference and
+    the definition it resolves to share a ``qualified_name``.
+    ``definition`` is that definition — the first declaration site in
+    source order when a symbol has several (a non-ANSI port declared
+    twice) — or ``None`` when the extractor resolved the use to a
+    symbol it emitted no declaration anchor for.
+
+    ``kind`` is one of :data:`XREF_REFERENCE_KINDS`. ``scope`` is the
+    qualified name of the innermost module / interface / program /
+    package / class / function / task whose body contains the use
+    (``""`` at compilation-unit scope); ``None`` only when no Verible
+    CST was available to place it.
+    """
+
+    name: str
+    qualified_name: str
+    kind: str
+    scope: str | None
+    location: SourceLocation
+    definition: Definition | None = None
+
+
+@dataclass(frozen=True)
+class XrefIndex:
+    """Cross-reference data folded in from the Kythe extractor.
+
+    ``indexed_files`` are the input files the extractor produced data
+    for; ``unindexed_files`` are input files it produced **nothing**
+    for (no cross-reference answer can cover them).  ``diagnostics``
+    are the extractor's own error lines (a missing `` `include``, a
+    syntax error inside an included file, a non-zero exit): the
+    extractor does not say which file they belong to, so any of them
+    means some indexed file may be only partially indexed.
+    :attr:`complete` is false in either case — callers must surface
+    that rather than present a partial answer as the whole story.
+    """
+
+    definitions: tuple[Definition, ...] = ()
+    references: tuple[Reference, ...] = ()
+    indexed_files: tuple[str, ...] = ()
+    unindexed_files: tuple[str, ...] = ()
+    diagnostics: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return not self.unindexed_files and not self.diagnostics
+
+
 @dataclass
 class ModuleTable:
     """Result of running the frontend over a project's source files.
@@ -489,3 +600,10 @@ class ModuleTable:
     # mermaid) use this to flatten interface ports into per-signal
     # rows via :func:`flatten_interface_ports`. (#105.)
     interfaces_by_name: dict[str, Interface] = field(default_factory=dict)
+    # Cross-reference data (definitions + references), populated only
+    # by the ``kythe`` frontend (rtl-buddy/rtl_buddy#199). ``None`` —
+    # not an empty index — for the verible / slang frontends, so
+    # consumers can tell "not asked for" from "asked for, found
+    # nothing". Read through :mod:`rtl_buddy_view.query`'s
+    # ``find_definition`` / ``find_references`` / ``callers_of``.
+    xref: XrefIndex | None = None

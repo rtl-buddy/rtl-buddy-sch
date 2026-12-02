@@ -87,9 +87,18 @@ VERIBLE_TOOLS: tuple[str, ...] = (
     "verible-verilog-project",
     "verible-verilog-format",
     "verible-verilog-lint",
+    "verible-verilog-kythe-extractor",
 )
 """Tools we know we'll call. ``find_binary`` validates one of these
 exists in the resolved bin directory before returning success."""
+
+KYTHE_EXTRACTOR = "verible-verilog-kythe-extractor"
+"""Cross-reference extractor used by the ``kythe`` frontend
+(rtl-buddy/rtl_buddy#199). It ships in the same pinned release tarball
+as ``verible-verilog-syntax`` (verified for the macOS and Linux x86_64
+assets of ``VERIBLE_PINNED_VERSION``), so the existing checksums cover
+it and :func:`find_binary` resolves it like any other tool: PATH first,
+then the vendored copy."""
 
 
 class VeribleInstallError(RuntimeError):

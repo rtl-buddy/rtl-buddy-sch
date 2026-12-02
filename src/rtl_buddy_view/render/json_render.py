@@ -234,6 +234,13 @@ def _build_payload(
         if axi_perf_map is not None and axi_perf_map.clock_period_ns:
             block["clock_period_ns"] = axi_perf_map.clock_period_ns
         payload["axi_perf"] = block
+    # Cross-references (rtl-buddy/rtl_buddy#199): present only when the
+    # table was parsed with the kythe frontend, so the verible / slang
+    # payload stays byte-identical.
+    if module_table is not None and module_table.xref is not None:
+        from rtl_buddy_view.query import xref_payload
+
+        payload["xref"] = xref_payload(module_table.xref)
     if embed_layout:
         payload["layout"] = _layout_block(
             node,
