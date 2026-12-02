@@ -46,11 +46,13 @@ src/rtl_buddy_view/
 ├── frontend/
 │   ├── __init__.py        # Frontend enum + parse_to_modules() factory
 │   ├── verible.py         # Verible CST walker → ModuleTable
+│   ├── kythe.py           # verible + verible-verilog-kythe-extractor → ModuleTable.xref
 │   └── slang.py           # slang frontend stub (NotImplementedError; #2 follow-up)
 ├── graph.py               # build_hierarchy(table, top) → HierNode tree
 ├── graph_export.py        # graph.json v1 (design tier); GRAPH_CONTRACT pinned
 ├── elk_export.py          # elk.json v1 (--format elk); ELK_CONTRACT pinned
-├── query.py               # walk, subtree, instances_of, port_connections, source_snippet
+├── query.py               # walk, subtree, instances_of, port_connections, source_snippet,
+│                          # find_definition / find_references / callers_of (kythe xref)
 ├── connectivity.py        # scope_connectivity(): sibling dataflow for --block-diagram
 ├── hints.py               # `// rbsch:` pragma scanner + hint sidecar → HintMap → apply_hints()
 ├── clock_colors.py        # per-figure clock → colour assignment + `clock-colors` overlay doc
@@ -251,7 +253,13 @@ The contract:
   plus `subtree --format` and `source-snippet --context` /
   `--no-line-numbers`. JSON (or snippet text) on stdout; renaming a
   verb, an emitted JSON key, or an exit code breaks the wrapper the
-  same way the render flags do.
+  same way the render flags do. The cross-reference verbs
+  `find-definition`, `find-references`, `callers-of`
+  ([rtl_buddy#199](https://github.com/rtl-buddy/rtl_buddy/issues/199))
+  take the same options, always load Kythe data (whatever `--frontend`
+  says) and print the envelope `{query, complete, unindexed_files,
+  diagnostics, results}`; the same stability rule applies once a
+  wrapper consumes them.
 - **JSON output schema** (pinned by `render.json_render.JSON_CONTRACT`
   + `tests/test_render_json.py::test_json_contract_keys_present_and_typed`):
   - `schema_version` (str) — currently `"1.0"`.
@@ -281,7 +289,9 @@ The contract:
 - **Exit codes**: `0` = success, `1` = unresolved top / parse failure
   / filelist invalid / bad domain map (`AnnotationsError`),
   `2` = frontend not implemented (`NotImplementedError`, e.g. slang
-  before Phase 2 activation). Match `rb cdc` exit-code conventions.
+  before Phase 2 activation). A missing
+  `verible-verilog-kythe-extractor` exits `1` (`kythe: …`), like a
+  missing `verible-verilog-syntax`. Match `rb cdc` exit-code conventions.
   The `graph` verb follows the same table.
 
 When changing any of the above, update

@@ -116,6 +116,47 @@ carries `elk`.
 A consumer that finds no `layout.elk` is reading output from an
 older `rtl-buddy-view`; regenerating with a current one is the fix.
 
+### 1.3 The `xref` block — only with `--frontend kythe`
+
+Rendering with `--frontend kythe` adds a top-level `xref` block: the
+cross-reference data the `kythe` frontend folds in from
+`verible-verilog-kythe-extractor`
+([rtl_buddy#199](https://github.com/rtl-buddy/rtl_buddy/issues/199)).
+With any other frontend the key is **absent** and the payload is
+byte-identical to what it was before the block existed.
+
+```jsonc
+"xref": {
+  "complete": true,
+  "indexed_files": ["/abs/xref_pkg.sv", "/abs/xref_top.sv"],
+  "unindexed_files": [],
+  "diagnostics": [],
+  "definitions": [
+    {"name": "bump", "qualified_name": "xref_pkg.bump", "kind": "function",
+     "scope": "xref_pkg",
+     "location": {"file": "/abs/xref_pkg.sv", "start_line": 7, "start_column": 29,
+                  "end_line": 7, "end_column": 33}}
+  ],
+  "references": [
+    {"name": "bump", "qualified_name": "xref_pkg.bump", "kind": "call",
+     "scope": "xref_top", "location": { /* … */ }, "definition": { /* as above */ }}
+  ]
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `complete` | bool | `false` when `unindexed_files` or `diagnostics` is non-empty — answers drawn from this block may then miss entries. |
+| `indexed_files` / `unindexed_files` | array of string | Input files the extractor did / did not produce data for. |
+| `diagnostics` | array of string | The extractor's own error lines (it does not say which file they concern) and any non-zero exit status. |
+| `definitions` | array | `{name, qualified_name, kind, scope, location}`, sorted by location. `qualified_name` is the declaration-scope chain joined with `.`; `scope` drops the last component (`""` at compilation-unit scope). |
+| `references` | array | `{name, qualified_name, kind, scope, location, definition}`, sorted by location. `kind` is `ref` / `call` / `import`; `scope` is the enclosing module / function / task body; `definition` the record it resolves to (or `null`). |
+
+The block is additive (top-level `additionalProperties: true`) and
+not in `JSON_CONTRACT`. Its kind vocabulary and the name syntax are
+documented with the `query find-definition` / `find-references` /
+`callers-of` verbs in the README.
+
 ## 2. Node objects
 
 ```jsonc

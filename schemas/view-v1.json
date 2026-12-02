@@ -48,6 +48,20 @@
       "items": {"type": "string"},
       "description": "Sorted list of overlay names whose annotation payloads contributed to this view. The viewer dispatches per-overlay JS modules off this list."
     },
+    "xref": {
+      "type": "object",
+      "description": "Cross-reference data (rtl-buddy/rtl_buddy#199). Present only when the payload was rendered with --frontend kythe; absent otherwise. complete is false when unindexed_files or diagnostics is non-empty: answers drawn from the block may then miss entries.",
+      "required": ["complete", "indexed_files", "unindexed_files", "diagnostics", "definitions", "references"],
+      "additionalProperties": true,
+      "properties": {
+        "complete": {"type": "boolean"},
+        "indexed_files": {"type": "array", "items": {"type": "string"}},
+        "unindexed_files": {"type": "array", "items": {"type": "string"}},
+        "diagnostics": {"type": "array", "items": {"type": "string"}},
+        "definitions": {"type": "array", "items": {"$ref": "#/$defs/xref_definition"}},
+        "references": {"type": "array", "items": {"$ref": "#/$defs/xref_reference"}}
+      }
+    },
     "layout": {
       "type": "object",
       "description": "Pre-baked layout payload. Optional: producers may omit it (consumers fall back to building their own layout from nodes + edges). When present, gives the consumer the exact graph the desktop --format dot renderer would emit — clusters, port-rank anchors, edge labels, and clock-domain palette included.",
@@ -71,6 +85,45 @@
     }
   },
   "$defs": {
+    "xref_location": {
+      "type": "object",
+      "required": ["file"],
+      "additionalProperties": true,
+      "properties": {
+        "file": {"type": "string"},
+        "start_line": {"type": ["integer", "null"]},
+        "start_column": {"type": ["integer", "null"]},
+        "end_line": {"type": ["integer", "null"]},
+        "end_column": {"type": ["integer", "null"]}
+      }
+    },
+    "xref_definition": {
+      "type": "object",
+      "description": "One declaration site. qualified_name is the declaration scope chain joined with '.'; scope is that chain minus the last component ('' at compilation-unit scope).",
+      "required": ["name", "qualified_name", "kind", "scope", "location"],
+      "additionalProperties": true,
+      "properties": {
+        "name": {"type": "string"},
+        "qualified_name": {"type": "string"},
+        "kind": {"type": "string"},
+        "scope": {"type": "string"},
+        "location": {"$ref": "#/$defs/xref_location"}
+      }
+    },
+    "xref_reference": {
+      "type": "object",
+      "description": "One use site. name / qualified_name name the referenced symbol; scope is the enclosing module / function / task body (null when unknown); definition is the declaration it resolves to.",
+      "required": ["name", "qualified_name", "kind", "scope", "location", "definition"],
+      "additionalProperties": true,
+      "properties": {
+        "name": {"type": "string"},
+        "qualified_name": {"type": "string"},
+        "kind": {"type": "string", "description": "ref | call | import"},
+        "scope": {"type": ["string", "null"]},
+        "location": {"$ref": "#/$defs/xref_location"},
+        "definition": {"anyOf": [{"$ref": "#/$defs/xref_definition"}, {"type": "null"}]}
+      }
+    },
     "node": {
       "type": "object",
       "required": ["id", "module", "is_blackbox", "parameters", "ports", "overlays"],

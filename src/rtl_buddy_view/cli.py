@@ -4,7 +4,7 @@ Phase 4 (#17) surface::
 
     rtl-buddy-view --top <module> --filelist <file> \\
                    [--format tree|dot|mermaid|json] [--output <path>] \\
-                   [--frontend verible|slang] \\
+                   [--frontend verible|slang|kythe] \\
                    [--overlay name=path]... \\
                    [--list-overlays] \\
                    [--clock-legend] [--block-diagram [--prune-flags]] \\
@@ -24,6 +24,8 @@ reset=…``. They'll be removed in the next major bump.
 Two subcommands sit alongside the render callback::
 
     rtl-buddy-view query <verb> …    # JSON answers over the hierarchy
+                                     # (+ find-definition / find-references /
+                                     #  callers-of over Kythe cross-refs)
     rtl-buddy-view graph -f <file> --top <module> -o graph.json
 
 ``graph`` (#126) exports the design tier of the knowledge graph —
@@ -63,9 +65,14 @@ from rtl_buddy_view.coverage_annotations import (
     CoverageMap,
 )
 from rtl_buddy_view import graph_export, query
-from rtl_buddy_view.extractor import ModuleTable
+from rtl_buddy_view.extractor import ModuleTable, XrefIndex
 from rtl_buddy_view import elk_export
 from rtl_buddy_view.frontend import Frontend, parse_to_modules
+from rtl_buddy_view.frontend.kythe import (
+    KytheExtractError,
+    KytheUnavailable,
+    attach_xref,
+)
 from rtl_buddy_view.frontend.verible import VeribleParseError, VeribleUnavailable
 from rtl_buddy_view.graph import (
     HierarchyError,
@@ -214,7 +221,10 @@ def main(
         "--frontend",
         case_sensitive=False,
         help="Parser frontend. verible (default) operates on the source "
-        "CST; slang (Phase 2) is the elaborated fallback.",
+        "CST; slang (Phase 2) is the elaborated fallback; kythe is the "
+        "verible parse plus cross-references from "
+        "verible-verilog-kythe-extractor (emitted as the `xref` block "
+        "with --format json; other formats are unchanged).",
     ),
     overlays_flag: list[str] = typer.Option(
         [],
@@ -793,13 +803,39 @@ def _parse_design_or_exit(filelist: Path, frontend: Frontend) -> ModuleTable:
         raise typer.Exit(code=1) from None
 
     try:
-        return parse_to_modules(files, frontend=frontend)
+        table = parse_to_modules(files, frontend=frontend)
     except (VeribleUnavailable, VeribleParseError) as e:
         typer.echo(f"verible: {e}", err=True)
+        raise typer.Exit(code=1) from None
+    except (KytheUnavailable, KytheExtractError) as e:
+        typer.echo(f"kythe: {e}", err=True)
         raise typer.Exit(code=1) from None
     except NotImplementedError as e:
         typer.echo(f"frontend: {e}", err=True)
         raise typer.Exit(code=2) from None
+    if table.xref is not None:
+        _warn_incomplete_xref(table.xref)
+    return table
+
+
+def _warn_incomplete_xref(index: XrefIndex) -> None:
+    """Tell the user which files the cross-reference data doesn't cover.
+
+    An incomplete index still answers — the structural parse is whole —
+    but every answer drawn from it may be missing entries, so it is
+    never presented silently as complete (rtl-buddy/rtl_buddy#199).
+    """
+    if index.complete:
+        return
+    typer.echo(
+        "kythe: cross-reference data is incomplete; answers may miss "
+        "definitions or references in the files below",
+        err=True,
+    )
+    for path in index.unindexed_files:
+        typer.echo(f"kythe: no cross-reference data for {path}", err=True)
+    for message in index.diagnostics:
+        typer.echo(f"kythe: extractor reported: {message}", err=True)
 
 
 def _resolve_tb_top(
@@ -878,7 +914,7 @@ _QueryFrontend = Annotated[
     typer.Option(
         "--frontend",
         case_sensitive=False,
-        help="Parser frontend (verible|slang).",
+        help="Parser frontend (verible|slang|kythe).",
     ),
 ]
 
@@ -1081,6 +1117,143 @@ def query_source_snippet(
         )
         raise typer.Exit(code=1)
     typer.echo(snippet)
+
+
+# --- cross-reference verbs (rtl-buddy/rtl_buddy#199) ------------------------
+#
+# Symbol lookups over the kythe frontend's definitions / references. They
+# always need the cross-reference data, so they load it whatever
+# ``--frontend`` says (``verible`` is upgraded to ``kythe``; the
+# structural table is identical). Output is one JSON envelope per call:
+#
+#     {"query": <name as given>, "complete": bool,
+#      "unindexed_files": [...], "diagnostics": [...], "results": [...]}
+#
+# ``complete`` / ``unindexed_files`` / ``diagnostics`` restate the index
+# coverage the ``kythe:`` stderr lines already warned about, so a
+# consumer reading stdout alone can still tell a partial answer from a
+# whole one.
+
+
+def _parse_with_xref_or_exit(filelist: Path, frontend: Frontend) -> ModuleTable:
+    effective = Frontend.kythe if frontend is Frontend.verible else frontend
+    table = _parse_design_or_exit(filelist, effective)
+    if table.xref is not None:
+        return table
+    # A structural frontend that doesn't fold cross-references in itself
+    # (only slang, a stub that raises before reaching here today).
+    try:  # pragma: no cover
+        table = attach_xref(table, parse_filelist(filelist))
+    except (KytheUnavailable, KytheExtractError) as e:  # pragma: no cover
+        typer.echo(f"kythe: {e}", err=True)
+        raise typer.Exit(code=1) from None
+    assert table.xref is not None  # pragma: no cover
+    _warn_incomplete_xref(table.xref)  # pragma: no cover
+    return table  # pragma: no cover
+
+
+def _xref_envelope(name: str, index: XrefIndex, results: list) -> dict:
+    return {
+        "query": name,
+        "complete": index.complete,
+        "unindexed_files": list(index.unindexed_files),
+        "diagnostics": list(index.diagnostics),
+        "results": [asdict(r) for r in results],
+    }
+
+
+def _symbol_lookup_or_exit(table: ModuleTable, name: str) -> tuple[list, list]:
+    """(definitions, references) matching ``name``; exit 1 on a bad name."""
+    try:
+        return query.find_definition(table, name), query.find_references(table, name)
+    except ValueError as e:
+        typer.echo(f"query: {e}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def _symbol_miss_exit(name: str, index: XrefIndex, what: str) -> None:
+    suffix = (
+        ""
+        if index.complete
+        else " (cross-reference data is incomplete; see the kythe: lines above)"
+    )
+    typer.echo(f"query: {what} {name!r} not found{suffix}", err=True)
+    raise typer.Exit(code=1)
+
+
+_SymbolName = Annotated[
+    str,
+    typer.Argument(
+        help="Symbol name: a bare identifier (every match) or a "
+        "declaration-scope-qualified name with '.' (or '::') separators, "
+        "e.g. 'r', 'top.r', 'cfg_pkg.inc' / 'cfg_pkg::inc'.",
+    ),
+]
+
+
+@query_app.command("find-definition")
+def query_find_definition(
+    name: _SymbolName,
+    top: _QueryTop,
+    filelist: _QueryFilelist,
+    frontend: _QueryFrontend = Frontend.verible,
+) -> None:
+    """Print the declaration site(s) of a symbol as a JSON envelope.
+
+    Needs verible-verilog-kythe-extractor (loaded whatever --frontend
+    says). Exits 1 when no definition matches. ``--top`` is accepted
+    for surface uniformity; symbol lookup is hierarchy-independent.
+    """
+    table = _parse_with_xref_or_exit(filelist, frontend)
+    assert table.xref is not None
+    definitions, _ = _symbol_lookup_or_exit(table, name)
+    if not definitions:
+        _symbol_miss_exit(name, table.xref, "definition of")
+    _emit_json(_xref_envelope(name, table.xref, definitions))
+
+
+@query_app.command("find-references")
+def query_find_references(
+    name: _SymbolName,
+    top: _QueryTop,
+    filelist: _QueryFilelist,
+    frontend: _QueryFrontend = Frontend.verible,
+) -> None:
+    """Print every use site of a symbol (refs, calls, imports) as JSON.
+
+    An empty ``results`` list for a symbol that is declared is a valid
+    answer (exit 0); a name that matches neither a definition nor a
+    reference exits 1.
+    """
+    table = _parse_with_xref_or_exit(filelist, frontend)
+    assert table.xref is not None
+    definitions, references = _symbol_lookup_or_exit(table, name)
+    if not definitions and not references:
+        _symbol_miss_exit(name, table.xref, "symbol")
+    _emit_json(_xref_envelope(name, table.xref, references))
+
+
+@query_app.command("callers-of")
+def query_callers_of(
+    symbol: _SymbolName,
+    top: _QueryTop,
+    filelist: _QueryFilelist,
+    frontend: _QueryFrontend = Frontend.verible,
+) -> None:
+    """Print the call sites of a function or task as JSON.
+
+    Each result's ``scope`` names the caller (the module / function /
+    task body the call sits in). An empty list for a symbol that exists
+    is a valid answer (exit 0); an unknown symbol exits 1.
+    """
+    table = _parse_with_xref_or_exit(filelist, frontend)
+    assert table.xref is not None
+    definitions, references = _symbol_lookup_or_exit(table, symbol)
+    if not definitions and not references:
+        _symbol_miss_exit(symbol, table.xref, "symbol")
+    _emit_json(
+        _xref_envelope(symbol, table.xref, [r for r in references if r.kind == "call"])
+    )
 
 
 # --- `graph` verb (rtl-buddy-view#126) --------------------------------------
