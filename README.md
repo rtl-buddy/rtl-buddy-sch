@@ -17,7 +17,9 @@ RTL hierarchy and connectivity visualization. Pluggable parser
 frontend ([Verible](https://github.com/chipsalliance/verible) for
 source-faithful CST, [slang](https://github.com/MikePopoloski/slang)
 via [pyslang](https://pypi.org/project/pyslang/) for elaborated views
-of generates / parameterized instances) → in-memory hierarchy graph →
+of generates / parameterized instances, and a `kythe` frontend that adds
+go-to-definition / find-references data from Verible's
+`verible-verilog-kythe-extractor`) → in-memory hierarchy graph →
 four renderers (ASCII tree, Graphviz `.dot`, Mermaid, JSON). With an
 optional clock-domain map from [rtl-buddy-cdc](https://github.com/rtl-buddy/rtl-buddy-cdc),
 every renderer overlays clock-domain context and flags asynchronous
@@ -470,9 +472,13 @@ rtl-buddy-view [OPTIONS]
                         payload (ports, formal pins, bus widths) for
                         an elkjs canvas; see docs/elk-json-v1.md.
 --output, -o PATH       Write to file instead of stdout.
---frontend [verible|slang]
+--frontend [verible|slang|kythe]
                         Parser frontend. [default: verible]
                         (slang activation is a Phase 2 follow-up.)
+                        kythe = the verible parse plus cross-references
+                        (see "Cross-references" below); with
+                        --format json they land in a top-level `xref`
+                        block, every other format is unchanged.
 --overlay name=path     Apply the named overlay. Repeatable.
                         Built-ins: axi-perf, clock, clock-colors,
                         clock-tb, coverage, hints, phys, reset, wave.
@@ -595,6 +601,79 @@ objects reuse the view.json v1 per-node vocabulary (`instance_path`,
 `extractor` dataclasses verbatim. Consumed downstream by
 `rb hier-query` in [rtl_buddy](https://github.com/rtl-buddy/rtl_buddy).
 
+### Cross-references (`--frontend kythe`)
+
+The `kythe` frontend answers the questions the hierarchy can't — where
+a net is driven and read, which blocks touch a signal, where a parameter
+or typedef is used, what an `import pkg::*` resolves to
+([rtl_buddy#199](https://github.com/rtl-buddy/rtl_buddy/issues/199)).
+It is the Verible structural parse (the module table is identical) plus
+one run of `verible-verilog-kythe-extractor` over the filelist, whose
+output is folded into typed `Definition` / `Reference` records on
+`ModuleTable.xref`. Kythe is only the wire format; nothing downstream
+sees a vname. The extractor ships in the same pinned Verible release
+as `verible-verilog-syntax`, so `scripts/fetch_verible.py` installs it
+too (PATH still wins).
+
+Three `query` verbs use it. They always load the cross-reference data,
+whatever `--frontend` says (`--top` is accepted for uniformity; lookup
+is hierarchy-independent):
+
+```sh
+rtl-buddy-view query find-definition <name>  --top T -f files.f
+rtl-buddy-view query find-references <name>  --top T -f files.f
+rtl-buddy-view query callers-of <symbol>     --top T -f files.f
+```
+
+**Names.** A symbol is named by its *declaration scope*, components
+joined with `.` (`::` is accepted too): `cfg_pkg.WIDTH`, `top.r`,
+`cfg_pkg.inc.v`. A name matches when it equals the trailing components
+of a symbol's qualified name, so a bare `r` matches every `r` and
+`top.r` narrows to module `top`'s. These are declaration scopes, not
+instance paths: `sub.a` is port `a` of module `sub`. Generate blocks
+appear as `anonymous-scope-<N>` (the extractor doesn't name them).
+
+**Output** is one JSON envelope:
+
+```jsonc
+{
+  "query": "xref_pkg::bump",
+  "complete": true,            // false: some file is not (fully) indexed
+  "unindexed_files": [],       // input files with no cross-reference data
+  "diagnostics": [],           // the extractor's own error lines
+  "results": [ /* Definition (find-definition) or Reference records */ ]
+}
+```
+
+A `Definition` is `{name, qualified_name, kind, scope, location}`; `kind`
+is one of `module interface program package class typedef function task
+parameter port argument instance genvar constant member variable macro`.
+A `Reference` is `{name, qualified_name, kind, scope, location,
+definition}` with `kind` `ref` / `call` / `import`, `scope` the
+qualified name of the module / function / task body the use sits in
+(for `callers-of`, the caller), and `definition` the record it resolves
+to. `location` is the identifier token's `SourceLocation`.
+
+Exit codes: `0` success — including an empty `results` list for a symbol
+that exists; `1` for a `find-definition` miss, a name that matches no
+symbol at all, an invalid name, a parse failure, or a missing extractor
+binary (`kythe: verible-verilog-kythe-extractor not found on PATH or in
+vendor/verible/; …`); `2` for an unimplemented frontend (`slang`).
+
+**Incomplete data is never silent.** The extractor skips files it can't
+index and reports problems (a missing `` `include``, a syntax error in an
+included file) on stderr without naming the file. When that happens the
+structural parse still succeeds, every `kythe:`-prefixed stderr line
+names the unindexed files and the extractor's messages, and `complete`
+is `false` in the envelope (and in view.json's `xref` block).
+
+Known extractor limits: files are indexed in filelist order and names
+resolve against what came before (list packages first, as for a
+compiler); an `import` in a module *header* (`module m import p::*; (…)`)
+is not followed, so uses through it are not reported — put the import
+in the module body; references into a generate block by index
+(`g[0].w`) and macro uses are not reported.
+
 ### `graph` — design knowledge graph
 
 `rtl-buddy-view graph` exports the elaborated design as a node-link
@@ -624,7 +703,7 @@ rtl-buddy-view graph -f files.f --top soc_top --tb-top tb_top \
 --output, -o PATH       Write here (parents created) instead of stdout; also
                         writes the <stem>-meta.json provenance sidecar.
 --project-root PATH     Root that node file paths are relative to. [default: cwd]
---frontend [verible|slang]
+--frontend [verible|slang|kythe]
                         Parser frontend. [default: verible]
 --meta / --no-meta      Write the provenance sidecar. [default: --meta]
 ```
@@ -686,6 +765,7 @@ A small surface is exported as a stable, SemVer-covered Python API for downstrea
 | Symbol                                            | Purpose                                                              |
 | ------------------------------------------------- | -------------------------------------------------------------------- |
 | `rtl_buddy_view.frontend.verible.locate_binary`   | Locate `verible-verilog-syntax` — PATH-first, vendored fallback      |
+| `rtl_buddy_view.query.find_definition` / `find_references` / `callers_of` | Cross-reference lookups over a `kythe`-frontend `ModuleTable` (rtl_buddy#199) |
 | `rtl_buddy_view.cst_cache.get_or_compute`         | Content-hashed CST cache; takes `verible_binary`, `compute`, `cache_dir` |
 | `rtl_buddy_view.cst_cache.cache_root`             | Cache-root path; takes optional `override`                           |
 | `rtl_buddy_view.offsets.OffsetIndex`              | Byte-offset → `(line, column)`, UTF-8-correct, O(log n)              |
